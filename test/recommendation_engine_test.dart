@@ -136,4 +136,40 @@ void main() {
     },
     skip: hasKey ? false : 'YT_API_KEY 미주입 — _get 가 키를 요구하므로 스킵',
   );
+
+  test(
+    'YoutubeApi: 같은 검색어/영상 재요청은 캐시 히트 → 네트워크 1회만 (§6.2)',
+    () async {
+      var searchHits = 0;
+      var videosHits = 0;
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path.endsWith('/search')) {
+          searchHits++;
+          return http.Response(_searchBody(), 200);
+        }
+        if (path.endsWith('/videos')) {
+          videosHits++;
+          return http.Response(_detailBody(), 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final api = YoutubeApi(client: client);
+
+      await api.search('flutter');
+      await api.search('flutter'); // 캐시 히트 → 호출 X
+      expect(searchHits, 1, reason: '동일 검색어 100유닛 재호출 방지');
+
+      await api.fetchVideoDetail(_currentVideoId);
+      await api.fetchVideoDetail(_currentVideoId); // 캐시 히트
+      expect(videosHits, 1, reason: '동일 영상 상세 재호출 방지');
+
+      // clearCache 후엔 다시 호출.
+      api.clearCache();
+      await api.search('flutter');
+      expect(searchHits, 2);
+    },
+    skip: hasKey ? false : 'YT_API_KEY 미주입 — _get 가 키를 요구하므로 스킵',
+  );
 }

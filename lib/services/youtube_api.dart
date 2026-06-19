@@ -23,33 +23,53 @@ class YoutubeApiException implements Exception {
 class YoutubeApi {
   final http.Client _client;
 
-  YoutubeApi({http.Client? client}) : _client = client ?? http.Client();
+  /// 세션 메모리 응답 캐시 (명세서 §6.2, §11 — 범위: 세션 메모리).
+  ///
+  /// `search.list` 가 100유닛/호출이라, 같은 영상 재진입·같은 검색어 반복 시
+  /// 재호출을 막아 쿼터 소진을 방지한다. [enableCache] 로 끌 수 있다.
+  final bool enableCache;
+  final Map<String, List<VideoItem>> _searchCache = {};
+  final Map<String, VideoDetail?> _detailCache = {};
+
+  YoutubeApi({http.Client? client, this.enableCache = true})
+      : _client = client ?? http.Client();
 
   /// videoId 의 상세(snippet + statistics)를 조회. 비용 1유닛/호출. (명세서 §4.2)
   ///
   /// 추천 키워드 추출(title + tags)의 입력이 된다.
-  /// 해당 영상이 없으면 null.
+  /// 해당 영상이 없으면 null. 캐시 히트 시 네트워크 호출 없음.
   Future<VideoDetail?> fetchVideoDetail(String id) async {
+    if (enableCache && _detailCache.containsKey(id)) {
+      return _detailCache[id];
+    }
+
     final json = await _get('videos', {
       'part': 'snippet,statistics',
       'id': id,
     });
 
     final items = json['items'];
-    if (items is! List || items.isEmpty) return null;
+    VideoDetail? detail;
+    if (items is List && items.isNotEmpty) {
+      final first = items.first;
+      if (first is Map<String, dynamic>) detail = VideoDetail.fromJson(first);
+    }
 
-    final first = items.first;
-    if (first is! Map<String, dynamic>) return null;
-    return VideoDetail.fromJson(first);
+    if (enableCache) _detailCache[id] = detail;
+    return detail;
   }
 
   /// 키워드 검색. 비용 100유닛/호출 → 추천 1세트의 기반이 된다.
   ///
-  /// [maxResults] 상한 50 (API 제약).
+  /// [maxResults] 상한 50 (API 제약). 캐시 히트 시 100유닛을 아낀다.
   Future<List<VideoItem>> search(
     String query, {
     int maxResults = 25,
   }) async {
+    final cacheKey = '$query|$maxResults';
+    final cached = _searchCache[cacheKey];
+    if (enableCache && cached != null) return cached;
+
     final json = await _get('search', {
       'part': 'snippet',
       'q': query,
@@ -58,35 +78,22 @@ class YoutubeApi {
     });
 
     final items = json['items'];
-    if (items is! List) return const [];
+    final results = items is! List
+        ? const <VideoItem>[]
+        : items
+            .whereType<Map<String, dynamic>>()
+            .map(VideoItem.fromSearchJson)
+            .whereType<VideoItem>()
+            .toList(growable: false);
 
-    return items
-        .whereType<Map<String, dynamic>>()
-        .map(VideoItem.fromSearchJson)
-        .whereType<VideoItem>()
-        .toList(growable: false);
+    if (enableCache) _searchCache[cacheKey] = results;
+    return results;
   }
 
-  /// videoId 목록의 상세를 조회. 비용 1유닛/호출.
-  ///
-  /// [ids] 는 한 번에 최대 50개.
-  Future<List<VideoItem>> videosByIds(List<String> ids) async {
-    if (ids.isEmpty) return const [];
-
-    final json = await _get('videos', {
-      'part': 'snippet',
-      'id': ids.take(50).join(','),
-      'maxResults': '50',
-    });
-
-    final items = json['items'];
-    if (items is! List) return const [];
-
-    return items
-        .whereType<Map<String, dynamic>>()
-        .map(VideoItem.fromVideoJson)
-        .whereType<VideoItem>()
-        .toList(growable: false);
+  /// 캐시를 비운다. (예: 사용자 수동 새로고침)
+  void clearCache() {
+    _searchCache.clear();
+    _detailCache.clear();
   }
 
   /// 공통 GET. 키 주입, URL 조립, 상태/파싱 에러 처리를 일원화한다.
