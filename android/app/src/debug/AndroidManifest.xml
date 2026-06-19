@@ -4,4 +4,7 @@
          to allow setting breakpoints, to provide hot reload, etc.
     -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- 개발 중 로컬 Ollama(http://...:11434) 호출을 위해 평문 HTTP 허용.
+         debug 빌드 전용이라 릴리스에는 영향 없음. -->
+    <application android:usesCleartextTraffic="true" />
 </manifest>

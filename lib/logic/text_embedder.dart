@@ -2,7 +2,7 @@ import 'dart:math' as math;
 
 /// 텍스트 → 벡터 임베딩 추상화. (추천 시스템 2단계)
 ///
-/// 구현은 온디바이스 EmbeddingGemma(`GemmaTextEmbedder`). 순수 로직(키워드
+/// 구현은 로컬 Ollama 서버(`OllamaEmbedder`, EmbeddingGemma). 순수 로직(키워드
 /// 추출·관련도)은 이 인터페이스에만 의존해 가짜 임베더로 테스트한다.
 abstract class TextEmbedder {
   /// 질의(현재 보고 있는 영상) 임베딩.

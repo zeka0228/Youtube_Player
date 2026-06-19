@@ -22,10 +22,12 @@ void main() {
     const extractor = SimpleKeywordExtractor();
 
     test('불용어 제거 + 핵심 키워드 추출 + 태그 보강', () async {
-      final keywords = await extractor.extract(
+      final keywords = (await extractor.extract(
         'The Best Flutter Tutorial for Beginners',
         tags: ['flutter', 'dart'],
-      );
+      ))
+          .map((k) => k.word)
+          .toList();
       expect(keywords, contains('flutter'));
       expect(keywords, contains('tutorial'));
       expect(keywords, contains('beginners'));
@@ -56,7 +58,9 @@ void main() {
       });
       const ex = EmbeddingKeywordExtractor(embedder, maxKeywords: 3);
 
-      final k = await ex.extract('flutter dart tutorial');
+      final k = (await ex.extract('flutter dart tutorial'))
+          .map((e) => e.word)
+          .toList();
       expect(k.first, 'flutter');
       expect(k.toSet().containsAll({'flutter', 'dart', 'tutorial'}), isTrue);
     });

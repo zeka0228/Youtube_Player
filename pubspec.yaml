@@ -37,8 +37,6 @@ dependencies:
   youtube_player_iframe: ^6.0.2
   http: ^1.6.0
   shared_preferences: ^2.3.0
-  flutter_gemma_embedder: 0.0.1-dev.1
-  path_provider: ^2.1.6
 
 dev_dependencies:
   flutter_test:
