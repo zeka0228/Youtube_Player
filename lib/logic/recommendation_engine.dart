@@ -4,12 +4,13 @@ import '../models/recommendations.dart';
 import '../models/video.dart';
 import '../services/youtube_api.dart';
 
-/// 추천 엔진 — 이 앱의 핵심 차별점. (기술명세서 §4.3)
+/// 추천 엔진 — 이 앱의 핵심 차별점. (기술명세서 §4.3 + 변경 C3)
 ///
 /// `search.list` 의 `relatedToVideoId` 는 2023-06-12 deprecated 되었으므로,
 /// 키워드 검색 1회(100유닛) 결과를 채널 기준으로 분류해 근사한다:
-///   1) 같은 채널의 다른 영상       → [Recommendations.sameChannel]
-///   2) 등장 빈도 상위 N개 타 채널   → [Recommendations.related] (셔플)
+///   1) 같은 채널의 다른 영상       (동일 채널 풀)
+///   2) 등장 빈도 상위 N개 타 채널   (관련 채널 풀, 셔플)
+/// 두 풀을 번갈아 병합(interleave)해 단일 [Recommendations.items] 로 노출한다.
 class RecommendationEngine {
   final YoutubeApi _api;
   final Random _random;
@@ -47,7 +48,22 @@ class RecommendationEngine {
       channelCount: relatedChannelCount,
     );
 
-    return Recommendations(sameChannel: sameChannel, related: related);
+    // 동일/관련 풀을 번갈아 병합 → 한 채널이 몰리지 않는 추천 리스트.
+    final merged = _interleave(sameChannel, related);
+    return Recommendations(items: merged);
+  }
+
+  /// 두 리스트를 라운드로빈으로 번갈아 합친다. (한 쪽이 짧으면 나머지 이어붙임)
+  /// 혹시 모를 중복(videoId)은 제거한다.
+  List<VideoItem> _interleave(List<VideoItem> a, List<VideoItem> b) {
+    final merged = <VideoItem>[];
+    final seen = <String>{};
+    final maxLen = a.length > b.length ? a.length : b.length;
+    for (var i = 0; i < maxLen; i++) {
+      if (i < a.length && seen.add(a[i].videoId)) merged.add(a[i]);
+      if (i < b.length && seen.add(b[i].videoId)) merged.add(b[i]);
+    }
+    return merged;
   }
 
   /// 제목 + 상위 태그 2개를 검색 키워드로 합친다.

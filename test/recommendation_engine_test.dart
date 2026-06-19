@@ -119,20 +119,21 @@ void main() {
       final detail = await api.fetchVideoDetail(_currentVideoId);
       final recs = await engine.build(detail!);
 
-      // 동일 채널: self1, self2 (현재 영상 self/VID_CURRENT 는 제외).
-      expect(
-        recs.sameChannel.map((v) => v.videoId).toSet(),
-        {'self1', 'self2'},
-      );
+      final ids = recs.items.map((v) => v.videoId).toSet();
+      final channels = recs.items.map((v) => v.channelId).toSet();
 
-      // 관련: CH_A(3) + CH_B(2) 만. CH_C(1) 는 빠짐.
-      final relatedChannels = recs.related.map((v) => v.channelId).toSet();
-      expect(relatedChannels, {'CH_A', 'CH_B'});
-      expect(recs.related.length, 5); // a1,a2,a3,b1,b2
+      // 병합 리스트: 동일 채널(self1,self2) + 빈도 상위 2채널(CH_A,CH_B).
+      expect(ids, {'self1', 'self2', 'a1', 'a2', 'a3', 'b1', 'b2'});
+      expect(recs.items.length, 7);
 
-      // 현재 영상은 어디에도 없어야 함.
-      final allIds = [...recs.sameChannel, ...recs.related].map((v) => v.videoId);
-      expect(allIds, isNot(contains(_currentVideoId)));
+      // 채널은 self + CH_A + CH_B 만. CH_C(빈도 1) 는 빠짐.
+      expect(channels, {_selfChannel, 'CH_A', 'CH_B'});
+
+      // 현재 영상은 추천에 없어야 함.
+      expect(ids, isNot(contains(_currentVideoId)));
+
+      // 병합은 인터리브 → 맨 앞은 동일 채널(self) 로 시작.
+      expect(recs.items.first.channelId, _selfChannel);
     },
     skip: hasKey ? false : 'YT_API_KEY 미주입 — _get 가 키를 요구하므로 스킵',
   );

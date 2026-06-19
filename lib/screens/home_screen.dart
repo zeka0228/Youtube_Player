@@ -163,14 +163,8 @@ class _HomeScreenState extends State<HomeScreen> {
     return ListView(
       padding: const EdgeInsets.only(bottom: 24),
       children: [
-        if (_recs.sameChannel.isNotEmpty) ...[
-          const _SectionHeader('동일 채널'),
-          ..._recs.sameChannel.map(_card),
-        ],
-        if (_recs.related.isNotEmpty) ...[
-          const _SectionHeader('관련 채널'),
-          ..._recs.related.map(_card),
-        ],
+        const _SectionHeader('추천 동영상'),
+        ..._recs.items.map(_card),
       ],
     );
   }
