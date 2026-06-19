@@ -9,6 +9,11 @@ import '../services/youtube_api.dart';
 import '../widgets/player_box.dart';
 import '../widgets/video_card.dart';
 
+/// 현재 본문에 무엇을 보여줄지. (변경 C4)
+/// - [searchResults]: 검색 결과 목록 (유튜브 검색 화면처럼)
+/// - [watching]     : 영상 재생 중 → 추천 동영상 목록
+enum _View { searchResults, watching }
+
 /// 통합 화면 — 검색·재생·동적 추천을 묶는다. (기술명세서 §2)
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -18,7 +23,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  /// 시작 시 자동 재생할 부트스트랩 검색어 (§11 미결정 → 데모 기본값).
+  /// 시작 시 검색 결과를 채울 부트스트랩 검색어 (§11 미결정 → 데모 기본값).
   static const String _bootstrapQuery = 'flutter tutorial';
 
   late final YoutubeApi _api;
@@ -27,7 +32,9 @@ class _HomeScreenState extends State<HomeScreen> {
   final TextEditingController _searchField = TextEditingController();
 
   VideoItem? _current;
+  List<VideoItem> _searchResults = const [];
   Recommendations _recs = Recommendations.empty;
+  _View _view = _View.searchResults;
   bool _busy = false;
   String? _error;
 
@@ -59,7 +66,7 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
-  /// 검색어로 첫 영상을 찾아 재생한다.
+  /// 검색어로 영상 목록을 가져와 결과 화면을 띄운다. (자동재생 X — 변경 C4)
   Future<void> _runSearch(String query) async {
     final q = query.trim();
     if (q.isEmpty || _busy) return;
@@ -67,18 +74,17 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _busy = true;
       _error = null;
+      _view = _View.searchResults;
     });
 
     try {
-      final results = await _api.search(q, maxResults: 1);
-      if (results.isEmpty) {
-        setState(() {
-          _busy = false;
-          _error = '"$q" 검색 결과가 없습니다.';
-        });
-        return;
-      }
-      await _playVideo(results.first);
+      final results = await _api.search(q, maxResults: 25);
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _searchResults = results;
+        _error = results.isEmpty ? '"$q" 검색 결과가 없습니다.' : null;
+      });
     } on YoutubeApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -93,6 +99,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _controller.loadVideoById(videoId: video.videoId);
     setState(() {
       _current = video;
+      _view = _View.watching;
       _busy = true;
       _error = null;
     });
@@ -124,15 +131,21 @@ class _HomeScreenState extends State<HomeScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('YouTube Player — 202310032 임준혁'),
-      ),
-      body: Column(
-        children: [
-          PlayerBox(controller: _controller, current: _current),
-          _SearchBar(
+        // 검색바를 최상단(AppBar 하단)으로 배치. (변경 C4)
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(60),
+          child: _SearchBar(
             controller: _searchField,
             enabled: !_busy && ApiConfig.hasApiKey,
             onSubmit: _runSearch,
           ),
+        ),
+      ),
+      body: Column(
+        children: [
+          // 플레이어는 영상이 선택된 뒤에만 노출 (검색 화면엔 숨김).
+          if (_current != null)
+            PlayerBox(controller: _controller, current: _current),
           if (_busy) const LinearProgressIndicator(minHeight: 2),
           Expanded(child: _buildContent()),
         ],
@@ -151,7 +164,11 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
-    if (_recs.isEmpty) {
+    final watching = _view == _View.watching;
+    final list = watching ? _recs.items : _searchResults;
+    final header = watching ? '추천 동영상' : '검색 결과';
+
+    if (list.isEmpty) {
       return Center(
         child: Text(
           _busy ? '불러오는 중…' : '검색어를 입력해 보세요.',
@@ -163,8 +180,8 @@ class _HomeScreenState extends State<HomeScreen> {
     return ListView(
       padding: const EdgeInsets.only(bottom: 24),
       children: [
-        const _SectionHeader('추천 동영상'),
-        ..._recs.items.map(_card),
+        _SectionHeader(header),
+        ...list.map(_card),
       ],
     );
   }
