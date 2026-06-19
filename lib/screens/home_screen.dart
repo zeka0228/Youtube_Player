@@ -6,13 +6,15 @@ import '../logic/recommendation_engine.dart';
 import '../models/recommendations.dart';
 import '../models/video.dart';
 import '../services/youtube_api.dart';
-import '../widgets/player_box.dart';
 import '../widgets/video_card.dart';
 
 /// 현재 본문에 무엇을 보여줄지. (변경 C4)
 /// - [searchResults]: 검색 결과 목록 (유튜브 검색 화면처럼)
 /// - [watching]     : 영상 재생 중 → 추천 동영상 목록
 enum _View { searchResults, watching }
+
+/// PiP 모드 상단 컨트롤 바 높이. (WebView 밖이라 탭이 항상 동작)
+const double _kPipBarHeight = 38;
 
 /// 통합 화면 — 검색·재생·동적 추천을 묶는다. (기술명세서 §2)
 class HomeScreen extends StatefulWidget {
@@ -161,8 +163,21 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  /// PiP 닫기 — 재생을 멈추고 플레이어를 내린다.
+  void _closePlayer() {
+    _controller.stopVideo(); // 위젯만 제거하면 오디오가 남을 수 있어 명시적 정지.
+    setState(() {
+      _current = null;
+      _recs = Recommendations.empty;
+      if (_view == _View.watching) _view = _View.searchResults;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    final watching = _view == _View.watching;
+    final hasVideo = _current != null;
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('YouTube Player — 202310032 임준혁'),
@@ -176,19 +191,60 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
       ),
-      body: Column(
-        children: [
-          // 플레이어는 영상이 선택된 뒤에만 노출 (검색 화면엔 숨김).
-          if (_current != null)
-            PlayerBox(controller: _controller, current: _current),
-          if (_busy) const LinearProgressIndicator(minHeight: 2),
-          Expanded(child: _buildContent()),
-        ],
+      // 단일 플레이어를 Stack 위에 띄우고 watch↔PiP 로 위치/크기만 전환한다.
+      // (위젯이 dispose 되지 않아 재생이 끊기지 않음 — 변경 C7)
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final fullW = constraints.maxWidth;
+          final fullH = constraints.maxHeight;
+          final playerFullH = fullW * 9 / 16;
+          // PiP 폭 = 화면 폭의 75% (최대 460). 화면 크기에 비례.
+          final pipW = (fullW * 0.75).clamp(220.0, 460.0);
+          // PiP 카드 = 영상(16:9) + 상단 컨트롤 바.
+          final pipH = pipW * 9 / 16 + _kPipBarHeight;
+          // PiP 가 떠 있는 동안엔 본문에 플레이어 높이만큼 상단 여백.
+          final contentTop = (watching && hasVideo) ? playerFullH : 0.0;
+          final pipActive = hasVideo && !watching;
+          // PiP 가림 방지용 본문 하단 여백 (pip 높이 + 마진).
+          final bottomPad = pipActive ? pipH + 28 : 24.0;
+
+          return Stack(
+            children: [
+              Positioned(
+                top: contentTop,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: Column(
+                  children: [
+                    if (_busy) const LinearProgressIndicator(minHeight: 2),
+                    Expanded(child: _buildContent(bottomPad: bottomPad)),
+                  ],
+                ),
+              ),
+              if (hasVideo)
+                AnimatedPositioned(
+                  duration: const Duration(milliseconds: 250),
+                  curve: Curves.easeInOut,
+                  left: watching ? 0 : (fullW - pipW - 12),
+                  top: watching ? 0 : (fullH - pipH - 12),
+                  width: watching ? fullW : pipW,
+                  height: watching ? playerFullH : pipH,
+                  child: _PlayerFrame(
+                    player: YoutubePlayer(controller: _controller),
+                    pip: !watching,
+                    onExpand: () => setState(() => _view = _View.watching),
+                    onClose: _closePlayer,
+                  ),
+                ),
+            ],
+          );
+        },
       ),
     );
   }
 
-  Widget _buildContent() {
+  Widget _buildContent({required double bottomPad}) {
     if (_error != null) {
       return _ErrorView(
         message: _error!,
@@ -202,8 +258,9 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_view == _View.watching) {
       if (_recs.isEmpty) return _centerMessage();
       return ListView(
-        padding: const EdgeInsets.only(bottom: 24),
+        padding: EdgeInsets.only(bottom: bottomPad),
         children: [
+          if (_current != null) _CurrentMeta(video: _current!),
           const _SectionHeader('추천 동영상'),
           ..._recs.items.map(_card),
         ],
@@ -215,7 +272,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return _centerMessage();
     }
     return ListView(
-      padding: const EdgeInsets.only(bottom: 24),
+      padding: EdgeInsets.only(bottom: bottomPad),
       children: [
         if (_searchVideos.isNotEmpty) ...[
           const _SectionHeader('동영상'),
@@ -244,6 +301,128 @@ class _HomeScreenState extends State<HomeScreen> {
           onTap: () => _playVideo(v),
         ),
       );
+}
+
+/// 플레이어 래퍼 — watch 모드는 풀블리드, PiP 모드는 둥근 모서리 + 그림자 +
+/// **영상 위쪽 별도 컨트롤 바**(확대/닫기). (변경 C7, BUG-002)
+///
+/// 컨트롤을 WebView **위에 겹치지 않고** 영상 밖(상단 바)에 두어, 안드로이드
+/// 플랫폼 뷰가 터치를 가로채는 문제와 무관하게 버튼이 항상 동작하도록 한다.
+/// [player] 는 항상 Column index 1(Expanded) 에 고정 → element 보존(연속 재생).
+class _PlayerFrame extends StatelessWidget {
+  final Widget player;
+  final bool pip;
+  final VoidCallback onExpand;
+  final VoidCallback onClose;
+
+  const _PlayerFrame({
+    required this.player,
+    required this.pip,
+    required this.onExpand,
+    required this.onClose,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(pip ? 10 : 0);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        boxShadow: pip
+            ? const [BoxShadow(color: Colors.black54, blurRadius: 8)]
+            : null,
+      ),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: Column(
+          children: [
+            // 컨트롤 바: PiP 에서만 높이를 가진다. WebView 밖이라 탭 신뢰 가능.
+            SizedBox(
+              height: pip ? _kPipBarHeight : 0,
+              child: pip
+                  ? _ControlBar(onExpand: onExpand, onClose: onClose)
+                  : null,
+            ),
+            // PiP 에선 영상 탭이 WebView(일시정지)로 새지 않게 무력화.
+            Expanded(child: IgnorePointer(ignoring: pip, child: player)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// PiP 상단 컨트롤 바 — 바 탭/확대 아이콘 = 전체화면, X = 닫기.
+class _ControlBar extends StatelessWidget {
+  final VoidCallback onExpand;
+  final VoidCallback onClose;
+
+  const _ControlBar({required this.onExpand, required this.onClose});
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.black87,
+      child: InkWell(
+        onTap: onExpand,
+        child: Row(
+          children: [
+            const SizedBox(width: 10),
+            const Icon(Icons.open_in_full, size: 16, color: Colors.white),
+            const SizedBox(width: 8),
+            const Expanded(
+              child: Text(
+                '탭하여 전체화면',
+                style: TextStyle(color: Colors.white70, fontSize: 12),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            IconButton(
+              onPressed: onClose,
+              icon: const Icon(Icons.close, size: 20, color: Colors.white),
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 38),
+              tooltip: '닫기',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// watch 모드 본문 최상단의 현재 영상 제목/채널. (옛 PlayerBox 메타 대체)
+class _CurrentMeta extends StatelessWidget {
+  final VideoItem video;
+
+  const _CurrentMeta({required this.video});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            video.title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.titleMedium,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            video.channelTitle,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// 상단 검색바.
