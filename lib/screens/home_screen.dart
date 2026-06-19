@@ -1,10 +1,18 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:youtube_player_iframe/youtube_player_iframe.dart';
 
 import '../config/api_config.dart';
+import '../logic/keyword_extractor.dart';
 import '../logic/recommendation_engine.dart';
+import '../logic/user_profile.dart';
 import '../models/recommendations.dart';
 import '../models/video.dart';
+import '../services/gemma_embedder.dart';
+import '../services/profile_repository.dart';
 import '../services/youtube_api.dart';
 import '../widgets/video_card.dart';
 
@@ -28,10 +36,15 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 시작 시 검색 결과를 채울 부트스트랩 검색어 (§11 미결정 → 데모 기본값).
   static const String _bootstrapQuery = 'flutter tutorial';
 
+  /// 온디바이스 임베딩 모델 파일명(앱 문서 디렉터리에 위치). 있으면 2단계 사용.
+  static const String _embeddingModelFile = 'embeddinggemma-300m.tflite';
+
   late final YoutubeApi _api;
-  late final RecommendationEngine _engine;
+  late RecommendationEngine _engine; // 임베더 로드 시 재구성될 수 있음.
   late final YoutubePlayerController _controller;
   final TextEditingController _searchField = TextEditingController();
+  final UserProfile _profile = UserProfile();
+  final ProfileRepository _profileRepo = ProfileRepository();
 
   /// 쇼츠 판정 상한 길이. 2024년 이후 쇼츠는 최대 3분.
   static const Duration _shortMaxDuration = Duration(minutes: 3);
@@ -48,7 +61,11 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _api = YoutubeApi();
-    _engine = RecommendationEngine(_api);
+    _engine = RecommendationEngine(
+      _api,
+      const SimpleKeywordExtractor(),
+      _profile,
+    );
     _controller = YoutubePlayerController(
       params: const YoutubePlayerParams(
         showFullscreenButton: true,
@@ -56,11 +73,43 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
 
+    _loadProfile(); // 저장된 카테고리 추천도/시청 기록 복원.
+    _initEmbedder(); // 모델이 있으면 2단계(임베딩) 엔진으로 교체.
+
     if (ApiConfig.hasApiKey) {
       _runSearch(_bootstrapQuery);
     } else {
       _error = 'YT_API_KEY 가 주입되지 않았습니다.\n'
           'flutter run --dart-define=YT_API_KEY=<KEY> 로 실행하세요.';
+    }
+  }
+
+  /// 저장된 개인화 프로필을 복원한다. (실패해도 빈 프로필로 시작)
+  Future<void> _loadProfile() async {
+    final data = await _profileRepo.load();
+    if (data != null && mounted) setState(() => _profile.restore(data));
+  }
+
+  /// 앱 문서 디렉터리에 임베딩 모델이 있으면 2단계 엔진으로 교체한다.
+  /// (모델 부재/초기화 실패 시 1단계 엔진 유지 → 앱은 항상 동작)
+  Future<void> _initEmbedder() async {
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final path = '${dir.path}/$_embeddingModelFile';
+      if (!File(path).existsSync()) return; // 모델 없으면 1단계 유지.
+
+      final embedder = await GemmaTextEmbedder.create(path);
+      if (!mounted) return;
+      setState(() {
+        _engine = RecommendationEngine(
+          _api,
+          EmbeddingKeywordExtractor(embedder), // 임베딩 키워드 추출
+          _profile,
+          embedder: embedder, // 임베딩 관련도
+        );
+      });
+    } catch (_) {
+      // 실패 시 1단계 엔진 유지.
     }
   }
 
@@ -154,6 +203,8 @@ class _HomeScreenState extends State<HomeScreen> {
         _recs = recs;
         _busy = false;
       });
+      // 엔진이 갱신한 개인화 프로필(카테고리 추천도)을 저장.
+      if (detail != null) unawaited(_profileRepo.save(_profile));
     } on YoutubeApiException catch (e) {
       if (!mounted) return;
       setState(() {

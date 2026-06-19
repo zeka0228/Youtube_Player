@@ -34,6 +34,7 @@ class YoutubeApi {
   final Map<String, List<VideoItem>> _searchCache = {};
   final Map<String, VideoDetail?> _detailCache = {};
   final Map<String, VideoMeta> _metaCache = {};
+  final Map<String, String> _categoryCache = {};
 
   YoutubeApi({http.Client? client, this.enableCache = true})
       : _client = client ?? http.Client();
@@ -150,11 +151,49 @@ class YoutubeApi {
     return width / height;
   }
 
+  /// videoId 목록의 카테고리 ID 를 일괄 조회. 비용 1유닛/호출.
+  ///
+  /// 개인화 재랭킹(카테고리 추천도)에 쓰인다. id→categoryId 맵 반환.
+  /// 캐시된 id 는 호출에서 제외. [ids] 는 한 번에 최대 50개.
+  Future<Map<String, String>> fetchCategories(List<String> ids) async {
+    final result = <String, String>{};
+    final missing = <String>[];
+    for (final id in ids) {
+      final cached = _categoryCache[id];
+      if (enableCache && cached != null) {
+        result[id] = cached;
+      } else {
+        missing.add(id);
+      }
+    }
+    if (missing.isEmpty) return result;
+
+    final json = await _get('videos', {
+      'part': 'snippet',
+      'id': missing.take(50).join(','),
+      'maxResults': '50',
+    });
+
+    final items = json['items'];
+    if (items is List) {
+      for (final it in items.whereType<Map<String, dynamic>>()) {
+        final id = it['id'] as String?;
+        final cat = (it['snippet'] as Map?)?['categoryId'] as String?;
+        if (id != null && cat != null) {
+          result[id] = cat;
+          if (enableCache) _categoryCache[id] = cat;
+        }
+      }
+    }
+    return result;
+  }
+
   /// 캐시를 비운다. (예: 사용자 수동 새로고침)
   void clearCache() {
     _searchCache.clear();
     _detailCache.clear();
     _metaCache.clear();
+    _categoryCache.clear();
   }
 
   /// 공통 GET. 키 주입, URL 조립, 상태/파싱 에러 처리를 일원화한다.

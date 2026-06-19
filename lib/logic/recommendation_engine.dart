@@ -1,108 +1,103 @@
-import 'dart:math';
-
 import '../models/recommendations.dart';
 import '../models/video.dart';
 import '../services/youtube_api.dart';
+import 'keyword_extractor.dart';
+import 'text_embedder.dart';
+import 'user_profile.dart';
 
-/// 추천 엔진 — 이 앱의 핵심 차별점. (기술명세서 §4.3 + 변경 C3)
+/// 추천 엔진 v2 — 키워드 검색 + (선택)임베딩 관련도 + 카테고리 개인화. (C8/C9)
 ///
-/// `search.list` 의 `relatedToVideoId` 는 2023-06-12 deprecated 되었으므로,
-/// 키워드 검색 1회(100유닛) 결과를 채널 기준으로 분류해 근사한다:
-///   1) 같은 채널의 다른 영상       (동일 채널 풀)
-///   2) 등장 빈도 상위 N개 타 채널   (관련 채널 풀, 셔플)
-/// 두 풀을 번갈아 병합(interleave)해 단일 [Recommendations.items] 로 노출한다.
+/// 흐름:
+///   1) 현재 영상 시청을 [UserProfile] 에 기록(카테고리 추천도 갱신)
+///   2) [KeywordExtractor] 로 제목/태그에서 핵심 키워드 추출 → 검색
+///   3) 후보 카테고리 조회 → **관련도 × 카테고리 추천도** 로 재랭킹
+///
+/// 관련도: [embedder] 가 있으면 현재 영상 vs 후보 제목의 **임베딩 코사인 유사도**
+/// (다국어), 없으면 **검색 순위**(1단계 폴백). 둘 다 0..1.
 class RecommendationEngine {
   final YoutubeApi _api;
-  final Random _random;
+  final KeywordExtractor _keywords;
+  final UserProfile _profile;
 
-  RecommendationEngine(this._api, {Random? random})
-      : _random = random ?? Random();
+  /// 온디바이스 임베더(2단계). null 이면 검색 순위로 관련도 계산(폴백).
+  final TextEmbedder? embedder;
 
-  /// [current] 영상을 기준으로 추천 묶음을 생성한다.
-  ///
-  /// 흐름: 키워드(제목+상위 태그) → 검색 30개 풀 → 동일/관련 채널 분류.
-  /// [relatedChannelCount] 만큼 등장 빈도 상위 타 채널을 선택한다.
-  Future<Recommendations> build(
-    VideoDetail current, {
-    int relatedChannelCount = 2,
-    int sameChannelLimit = 6,
-    int searchPoolSize = 30,
-  }) async {
-    final query = _extractKeywords(current);
+  /// 점수 가중치 — 관련도 vs 개인화(카테고리 추천도).
+  final double relevanceWeight;
+  final double affinityWeight;
+
+  RecommendationEngine(
+    this._api,
+    this._keywords,
+    this._profile, {
+    this.embedder,
+    this.relevanceWeight = 0.6,
+    this.affinityWeight = 0.4,
+  });
+
+  /// [current] 영상을 기준으로 개인화 추천을 생성한다.
+  Future<Recommendations> build(VideoDetail current, {int poolSize = 25}) async {
+    // 1) 시청 기록 → 카테고리 추천도 갱신.
+    _profile.recordWatch(current.videoId, current.categoryId);
+
+    // 2) 키워드 추출 → 검색.
+    final keywords = await _keywords.extract(current.title, tags: current.tags);
+    final query = keywords.join(' ').trim();
     if (query.isEmpty) return Recommendations.empty;
 
-    final pool = await _api.search(query, maxResults: searchPoolSize);
-
-    // 현재 재생 중인 영상은 추천에서 제외.
+    final pool = await _api.search(query, maxResults: poolSize);
     final candidates =
         pool.where((v) => v.videoId != current.videoId).toList();
+    if (candidates.isEmpty) return Recommendations.empty;
 
-    final sameChannel = candidates
-        .where((v) => v.channelId == current.channelId)
-        .take(sameChannelLimit)
-        .toList(growable: false);
+    // 3) 후보 카테고리 보강.
+    final categories =
+        await _api.fetchCategories(candidates.map((v) => v.videoId).toList());
 
-    final related = _pickRelated(
-      candidates,
-      excludeChannelId: current.channelId,
-      channelCount: relatedChannelCount,
+    // 4) 관련도 계산 (임베딩 유사도 or 검색 순위).
+    final relevances = await _relevances(current, candidates);
+
+    // 5) 점수 = 관련도 × 카테고리 추천도 → 내림차순 정렬.
+    final scored = <_Scored>[];
+    for (var i = 0; i < candidates.length; i++) {
+      final v = candidates[i];
+      final affinity = _profile.affinity(categories[v.videoId]);
+      final score = relevanceWeight * relevances[i] + affinityWeight * affinity;
+      scored.add(_Scored(v, score));
+    }
+    scored.sort((a, b) => b.score.compareTo(a.score));
+
+    return Recommendations(
+      items: scored.map((e) => e.video).toList(growable: false),
     );
-
-    // 동일/관련 풀을 번갈아 병합 → 한 채널이 몰리지 않는 추천 리스트.
-    final merged = _interleave(sameChannel, related);
-    return Recommendations(items: merged);
   }
 
-  /// 두 리스트를 라운드로빈으로 번갈아 합친다. (한 쪽이 짧으면 나머지 이어붙임)
-  /// 혹시 모를 중복(videoId)은 제거한다.
-  List<VideoItem> _interleave(List<VideoItem> a, List<VideoItem> b) {
-    final merged = <VideoItem>[];
-    final seen = <String>{};
-    final maxLen = a.length > b.length ? a.length : b.length;
-    for (var i = 0; i < maxLen; i++) {
-      if (i < a.length && seen.add(a[i].videoId)) merged.add(a[i]);
-      if (i < b.length && seen.add(b[i].videoId)) merged.add(b[i]);
+  /// 후보별 관련도 0..1. embedder 가 있으면 임베딩 코사인 유사도, 없으면 검색 순위.
+  /// 임베딩 실패 시 안전하게 검색 순위로 폴백.
+  Future<List<double>> _relevances(
+    VideoDetail current,
+    List<VideoItem> candidates,
+  ) async {
+    final embed = embedder;
+    if (embed != null) {
+      try {
+        final currentVec = await embed.embedQuery(current.title);
+        final candVecs =
+            await embed.embedDocuments(candidates.map((v) => v.title).toList());
+        return [
+          for (final v in candVecs) similarityScore(v, currentVec),
+        ];
+      } catch (_) {
+        // 임베딩 실패 → 검색 순위 폴백.
+      }
     }
-    return merged;
+    final n = candidates.length;
+    return [for (var i = 0; i < n; i++) n == 1 ? 1.0 : 1.0 - (i / (n - 1))];
   }
+}
 
-  /// 제목 + 상위 태그 2개를 검색 키워드로 합친다.
-  /// 태그가 없으면(§8.1 A4) 제목으로 폴백.
-  String _extractKeywords(VideoDetail v) {
-    final parts = <String>[];
-    if (v.title.isNotEmpty) parts.add(v.title);
-    parts.addAll(v.tags.take(2));
-    return parts.join(' ').trim();
-  }
-
-  /// 동일 채널을 제외한 후보를 채널별 등장 빈도로 집계,
-  /// 상위 [channelCount]개 채널의 영상을 모아 셔플한다.
-  List<VideoItem> _pickRelated(
-    List<VideoItem> candidates, {
-    required String excludeChannelId,
-    required int channelCount,
-  }) {
-    final others = candidates
-        .where((v) => v.channelId != excludeChannelId && v.channelId.isNotEmpty)
-        .toList();
-
-    // 채널별 등장 빈도 집계.
-    final counts = <String, int>{};
-    for (final v in others) {
-      counts[v.channelId] = (counts[v.channelId] ?? 0) + 1;
-    }
-
-    // 빈도 상위 channelCount개 채널 선정.
-    final topChannels = (counts.entries.toList()
-          ..sort((a, b) => b.value.compareTo(a.value)))
-        .take(channelCount)
-        .map((e) => e.key)
-        .toSet();
-
-    final related =
-        others.where((v) => topChannels.contains(v.channelId)).toList()
-          ..shuffle(_random); // 랜덤 출력 (명세서 §4.3)
-
-    return related;
-  }
+class _Scored {
+  final VideoItem video;
+  final double score;
+  const _Scored(this.video, this.score);
 }
