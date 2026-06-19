@@ -137,6 +137,9 @@ class VideoDetail extends VideoItem {
   /// 조회수. statistics 가 비공개면 0.
   final int viewCount;
 
+  /// YouTube 영상 카테고리 ID (예: Music=10, Gaming=20). 개인화 점수의 키.
+  final String categoryId;
+
   const VideoDetail({
     required super.videoId,
     required super.title,
@@ -146,6 +149,7 @@ class VideoDetail extends VideoItem {
     super.publishedAt,
     this.tags = const [],
     this.viewCount = 0,
+    this.categoryId = '',
   });
 
   /// `videos.list` item(snippet + statistics) 1건을 파싱한다.
@@ -171,6 +175,7 @@ class VideoDetail extends VideoItem {
       publishedAt: VideoItem.parseDate(snippet['publishedAt'] as String?),
       tags: tags,
       viewCount: int.tryParse(statistics['viewCount'] as String? ?? '') ?? 0,
+      categoryId: snippet['categoryId'] as String? ?? '',
     );
   }
 }

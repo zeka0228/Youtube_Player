@@ -1,10 +1,18 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:youtube_player_iframe/youtube_player_iframe.dart';
 
 import '../config/api_config.dart';
+import '../logic/keyword_extractor.dart';
+import '../logic/query_builder.dart';
 import '../logic/recommendation_engine.dart';
+import '../logic/user_profile.dart';
 import '../models/recommendations.dart';
 import '../models/video.dart';
+import '../services/ollama_embedder.dart';
+import '../services/profile_repository.dart';
 import '../services/youtube_api.dart';
 import '../widgets/video_card.dart';
 
@@ -28,10 +36,28 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 시작 시 검색 결과를 채울 부트스트랩 검색어 (§11 미결정 → 데모 기본값).
   static const String _bootstrapQuery = 'flutter tutorial';
 
+  /// 로컬 Ollama 주소. 웹=localhost, 안드로이드 에뮬레이터=10.0.2.2(호스트 PC).
+  /// 실기기/오버라이드는 `--dart-define=OLLAMA_HOST=http://<PC_LAN_IP>:11434`.
+  static const String _ollamaHost = String.fromEnvironment(
+    'OLLAMA_HOST',
+    defaultValue:
+        kIsWeb ? 'http://localhost:11434' : 'http://10.0.2.2:11434',
+  );
+
+  /// Ollama 임베딩 모델 태그(`ollama list` 의 NAME 과 정확히 일치해야 함).
+  static const String _ollamaModel =
+      String.fromEnvironment('OLLAMA_MODEL', defaultValue: 'embeddinggemma:300m');
+
+  /// 검색 강도/재랭킹 튜닝 — 여기서 한 곳으로 조절. (변경 C10)
+  /// 예: maxRepeat 2~3 으로 강한 키워드 강조, minKeywordScore 로 약한 단어 컷.
+  static const SearchTuning _tuning = SearchTuning();
+
   late final YoutubeApi _api;
-  late final RecommendationEngine _engine;
+  late RecommendationEngine _engine; // 임베더 로드 시 재구성될 수 있음.
   late final YoutubePlayerController _controller;
   final TextEditingController _searchField = TextEditingController();
+  final UserProfile _profile = UserProfile();
+  final ProfileRepository _profileRepo = ProfileRepository();
 
   /// 쇼츠 판정 상한 길이. 2024년 이후 쇼츠는 최대 3분.
   static const Duration _shortMaxDuration = Duration(minutes: 3);
@@ -44,11 +70,20 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _busy = false;
   String? _error;
 
+  /// 임베딩(2단계) 엔진 활성화 여부 + 로딩 완료 future(첫 추천 전 대기용).
+  bool _embeddingActive = false;
+  Future<void>? _embedderInit;
+
   @override
   void initState() {
     super.initState();
     _api = YoutubeApi();
-    _engine = RecommendationEngine(_api);
+    _engine = RecommendationEngine(
+      _api,
+      const SimpleKeywordExtractor(),
+      _profile,
+      tuning: _tuning,
+    );
     _controller = YoutubePlayerController(
       params: const YoutubePlayerParams(
         showFullscreenButton: true,
@@ -56,11 +91,52 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
 
+    _loadProfile(); // 저장된 카테고리 추천도/시청 기록 복원.
+    _embedderInit = _initEmbedder(); // 모델 있으면 2단계 엔진으로 교체.
+
     if (ApiConfig.hasApiKey) {
       _runSearch(_bootstrapQuery);
     } else {
       _error = 'YT_API_KEY 가 주입되지 않았습니다.\n'
           'flutter run --dart-define=YT_API_KEY=<KEY> 로 실행하세요.';
+    }
+  }
+
+  /// 저장된 개인화 프로필을 복원한다. (실패해도 빈 프로필로 시작)
+  Future<void> _loadProfile() async {
+    final data = await _profileRepo.load();
+    if (data != null && mounted) setState(() => _profile.restore(data));
+  }
+
+  /// 임베딩 엔진을 준비한다: 로컬 Ollama 서버가 떠 있으면 2단계로 교체,
+  /// 없으면 1단계 유지 → 앱은 항상 동작.
+  Future<void> _initEmbedder() async {
+    try {
+      final ollama = OllamaEmbedder(baseUrl: _ollamaHost, model: _ollamaModel);
+      // 모델 로딩과 무관하게 서버 도달만 빠르게 확인(첫 임베드는 느릴 수 있음).
+      if (!await ollama.reachable()) {
+        debugPrint('[embed] Ollama 미도달 ($_ollamaHost) → 1단계 유지');
+        return;
+      }
+      if (!mounted) return;
+      debugPrint('[embed] Ollama 연결 ($_ollamaHost, $_ollamaModel) → 임베딩 ON');
+      // 모델을 미리 GPU 에 올려둔다(첫 추천의 콜드 로딩 지연 제거). 결과는 버림.
+      final warmSw = Stopwatch()..start();
+      unawaited(ollama.embedQuery('warmup').then((_) {
+        debugPrint('[embed] 워밍업 완료 ${warmSw.elapsedMilliseconds}ms');
+      }).catchError((_) {}));
+      setState(() {
+        _embeddingActive = true;
+        _engine = RecommendationEngine(
+          _api,
+          EmbeddingKeywordExtractor(ollama), // 임베딩 키워드 추출
+          _profile,
+          embedder: ollama, // 임베딩 관련도
+          tuning: _tuning,
+        );
+      });
+    } catch (e) {
+      debugPrint('[embed] Ollama 초기화 실패 ($_ollamaHost) → 1단계 유지: $e');
     }
   }
 
@@ -146,7 +222,18 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 현재 영상 상세 → 추천 엔진 → 리스트 갱신.
   Future<void> _refreshRecommendations(String videoId) async {
     try {
-      final detail = await _api.fetchVideoDetail(videoId);
+      // 임베더 로딩이 끝나길 기다려, 첫 영상부터 임베딩으로 추천(레이스 제거).
+      final sw = Stopwatch()..start();
+      await _embedderInit;
+      final tEmbedderWait = sw.elapsedMilliseconds;
+      // videos.list 가 상세를 안 주는 영상(비공개/제한 등)은 탭한 항목으로 폴백.
+      final detail = await _api.fetchVideoDetail(videoId) ??
+          (_current != null ? _detailFromItem(_current!) : null);
+      debugPrint('[rec] ⏱ 임베더대기 ${tEmbedderWait}ms, '
+          '상세조회 ${sw.elapsedMilliseconds - tEmbedderWait}ms');
+      if (detail == null) {
+        debugPrint('[rec] 빈 추천: 상세 없음 + 폴백 항목 없음 (id=$videoId)');
+      }
       final recs =
           detail == null ? Recommendations.empty : await _engine.build(detail);
       if (!mounted) return;
@@ -154,6 +241,8 @@ class _HomeScreenState extends State<HomeScreen> {
         _recs = recs;
         _busy = false;
       });
+      // 엔진이 갱신한 개인화 프로필(카테고리 추천도)을 저장.
+      if (detail != null) unawaited(_profileRepo.save(_profile));
     } on YoutubeApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -162,6 +251,16 @@ class _HomeScreenState extends State<HomeScreen> {
       });
     }
   }
+
+  /// 상세를 못 받은 영상의 추천을 위해, 탭한 항목(검색 결과)으로 최소 상세를 만든다.
+  VideoDetail _detailFromItem(VideoItem v) => VideoDetail(
+        videoId: v.videoId,
+        title: v.title,
+        channelId: v.channelId,
+        channelTitle: v.channelTitle,
+        thumbnailUrl: v.thumbnailUrl,
+        publishedAt: v.publishedAt,
+      );
 
   /// PiP 닫기 — 재생을 멈추고 플레이어를 내린다.
   void _closePlayer() {
@@ -256,12 +355,22 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     if (_view == _View.watching) {
-      if (_recs.isEmpty) return _centerMessage();
+      if (_recs.isEmpty) {
+        return Center(
+          child: Text(
+            _busy ? '추천 불러오는 중…' : '이 영상에 대한 추천을 찾지 못했어요.',
+            style: Theme.of(context).textTheme.bodyMedium,
+          ),
+        );
+      }
       return ListView(
         padding: EdgeInsets.only(bottom: bottomPad),
         children: [
           if (_current != null) _CurrentMeta(video: _current!),
-          const _SectionHeader('추천 동영상'),
+          _SectionHeader(
+            _embeddingActive ? '추천 동영상 · 임베딩' : '추천 동영상',
+            icon: _embeddingActive ? Icons.auto_awesome : null,
+          ),
           ..._recs.items.map(_card),
         ],
       );
