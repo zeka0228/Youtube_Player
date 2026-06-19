@@ -273,6 +273,112 @@ void main() {
   );
 
   test(
+    'RecommendationEngine: 검색 0건이면 쿼리를 넓혀 재검색 (BUG-003)',
+    () async {
+      var searchCalls = 0;
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path.endsWith('/search')) {
+          searchCalls++;
+          // 1차(전체 키워드)=0건, 2차(넓힌 쿼리)=후보 반환.
+          final items = searchCalls == 1
+              ? const []
+              : [_searchItem('c1', 'CH'), _searchItem('c2', 'CH')];
+          return http.Response(jsonEncode({'items': items}), 200);
+        }
+        if (path.endsWith('/videos')) {
+          return http.Response(
+            jsonEncode({
+              'items': [
+                {'id': 'c1', 'snippet': {'categoryId': 'X'}},
+                {'id': 'c2', 'snippet': {'categoryId': 'X'}},
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final engine = RecommendationEngine(
+        YoutubeApi(client: client),
+        const SimpleKeywordExtractor(),
+        UserProfile(),
+      );
+      const current = VideoDetail(
+        videoId: 'cur',
+        title: 'Alpha Bravo Charlie',
+        channelId: 'CH',
+        channelTitle: 'x',
+        thumbnailUrl: '',
+        categoryId: 'X',
+      );
+
+      final recs = await engine.build(current);
+      expect(searchCalls, 2, reason: '전체 키워드 0건 → 넓힌 쿼리로 재검색');
+      expect(recs.items.map((v) => v.videoId).toSet(), {'c1', 'c2'});
+    },
+    skip: hasKey ? false : 'YT_API_KEY 미주입 — _get 가 키를 요구하므로 스킵',
+  );
+
+  test(
+    'RecommendationEngine: 최대 10개 + 동일 채널 2개 섞기',
+    () async {
+      final selfIds = ['s1', 's2', 's3'];
+      final otherIds = List.generate(12, (i) => 'o$i');
+      final allIds = [...selfIds, ...otherIds];
+
+      String searchBody() => jsonEncode({
+            'items': [
+              for (final id in selfIds) _searchItem(id, 'SELF'),
+              for (final id in otherIds) _searchItem(id, 'OTH'),
+            ],
+          });
+      String categoriesBody() => jsonEncode({
+            'items': [
+              for (final id in allIds)
+                {'id': id, 'snippet': {'categoryId': 'X'}},
+            ],
+          });
+
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path.endsWith('/search')) return http.Response(searchBody(), 200);
+        if (path.endsWith('/videos')) {
+          return http.Response(categoriesBody(), 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final engine = RecommendationEngine(
+        YoutubeApi(client: client),
+        const SimpleKeywordExtractor(),
+        UserProfile(),
+      );
+      const current = VideoDetail(
+        videoId: 'cur',
+        title: 'cur',
+        channelId: 'SELF',
+        channelTitle: 'Self',
+        thumbnailUrl: '',
+        categoryId: 'X',
+      );
+
+      final recs = await engine.build(current);
+      final items = recs.items;
+
+      // 최대 10개로 컷.
+      expect(items.length, 10);
+      // 동일 채널(SELF)이 정확히 2개 섞임.
+      final selfCount = items.where((v) => v.channelId == 'SELF').length;
+      expect(selfCount, 2);
+      // 나머지는 다른 채널.
+      expect(items.where((v) => v.channelId == 'OTH').length, 8);
+    },
+    skip: hasKey ? false : 'YT_API_KEY 미주입 — _get 가 키를 요구하므로 스킵',
+  );
+
+  test(
     'YoutubeApi: 같은 검색어/영상 재요청은 캐시 히트 → 네트워크 1회만 (§6.2)',
     () async {
       var searchHits = 0;

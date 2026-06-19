@@ -151,6 +151,39 @@ class YoutubeApi {
     return width / height;
   }
 
+  /// 특정 채널의 최신 영상을 조회. 비용 100유닛/호출.
+  ///
+  /// 추천에 "현재 영상 채널" 영상을 섞기 위함. 캐시 적용.
+  Future<List<VideoItem>> searchChannel(
+    String channelId, {
+    int maxResults = 6,
+  }) async {
+    if (channelId.isEmpty) return const [];
+    final cacheKey = 'ch:$channelId|$maxResults';
+    final cached = _searchCache[cacheKey];
+    if (enableCache && cached != null) return cached;
+
+    final json = await _get('search', {
+      'part': 'snippet',
+      'channelId': channelId,
+      'type': 'video',
+      'order': 'date',
+      'maxResults': '$maxResults',
+    });
+
+    final items = json['items'];
+    final results = items is! List
+        ? const <VideoItem>[]
+        : items
+            .whereType<Map<String, dynamic>>()
+            .map(VideoItem.fromSearchJson)
+            .whereType<VideoItem>()
+            .toList(growable: false);
+
+    if (enableCache) _searchCache[cacheKey] = results;
+    return results;
+  }
+
   /// videoId 목록의 카테고리 ID 를 일괄 조회. 비용 1유닛/호출.
   ///
   /// 개인화 재랭킹(카테고리 추천도)에 쓰인다. id→categoryId 맵 반환.
