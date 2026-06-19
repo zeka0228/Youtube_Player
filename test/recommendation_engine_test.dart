@@ -89,6 +89,31 @@ void main() {
     expect(video!.title, 'Tom & Jerry \'99"');
   });
 
+  test('VideoItem.parseIsoDuration 은 ISO8601 기간을 파싱한다', () {
+    expect(VideoItem.parseIsoDuration('PT45S'), const Duration(seconds: 45));
+    expect(VideoItem.parseIsoDuration('PT1M30S'),
+        const Duration(minutes: 1, seconds: 30));
+    expect(VideoItem.parseIsoDuration('PT1H2M3S'),
+        const Duration(hours: 1, minutes: 2, seconds: 3));
+    expect(VideoItem.parseIsoDuration(null), isNull);
+    expect(VideoItem.parseIsoDuration('garbage'), isNull);
+  });
+
+  test('VideoItem.durationLabel 은 m:ss / h:mm:ss 로 포맷한다', () {
+    VideoItem v(Duration d) => VideoItem(
+          videoId: 'x',
+          title: 't',
+          channelId: 'c',
+          channelTitle: 'ct',
+          thumbnailUrl: '',
+          duration: d,
+        );
+    expect(v(const Duration(seconds: 45)).durationLabel, '0:45');
+    expect(v(const Duration(minutes: 1, seconds: 5)).durationLabel, '1:05');
+    expect(v(const Duration(hours: 1, minutes: 2, seconds: 3)).durationLabel,
+        '1:02:03');
+  });
+
   test('VideoDetail.fromJson 은 태그와 조회수를 파싱한다', () {
     final detail = VideoDetail.fromJson(
       (jsonDecode(_detailBody())['items'] as List).first
@@ -170,6 +195,49 @@ void main() {
       api.clearCache();
       await api.search('flutter');
       expect(searchHits, 2);
+    },
+    skip: hasKey ? false : 'YT_API_KEY 미주입 — _get 가 키를 요구하므로 스킵',
+  );
+
+  test(
+    'fetchVideoMeta: 길이 + embedHtml 종횡비 파싱 → 가로/세로 구분 (C6)',
+    () async {
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/videos')) {
+          return http.Response(
+            jsonEncode({
+              'items': [
+                {
+                  'id': 'land',
+                  'contentDetails': {'duration': 'PT10M'},
+                  'player': {
+                    'embedHtml':
+                        '<iframe width="320" height="180" src="x"></iframe>'
+                  },
+                },
+                {
+                  'id': 'vert',
+                  'contentDetails': {'duration': 'PT0M45S'},
+                  'player': {
+                    'embedHtml':
+                        '<iframe width="320" height="569" src="x"></iframe>'
+                  },
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final api = YoutubeApi(client: client);
+      final meta = await api.fetchVideoMeta(['land', 'vert']);
+
+      expect(meta['land']!.duration, const Duration(minutes: 10));
+      expect(meta['land']!.aspectRatio! > 1, isTrue); // 가로
+      expect(meta['vert']!.duration, const Duration(seconds: 45));
+      expect(meta['vert']!.aspectRatio! < 1, isTrue); // 세로
     },
     skip: hasKey ? false : 'YT_API_KEY 미주입 — _get 가 키를 요구하므로 스킵',
   );

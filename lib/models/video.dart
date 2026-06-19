@@ -9,6 +9,14 @@ class VideoItem {
   final String thumbnailUrl;
   final DateTime? publishedAt;
 
+  /// 영상 길이. search.list 엔 없고 videos.list(contentDetails)로 보강한다.
+  /// null = 아직 미조회.
+  final Duration? duration;
+
+  /// 가로/세로 비율 = width / height. videos.list(player)의 embedHtml 에서 보강.
+  /// < 1 이면 세로(쇼츠 후보). null = 미조회.
+  final double? aspectRatio;
+
   const VideoItem({
     required this.videoId,
     required this.title,
@@ -16,7 +24,45 @@ class VideoItem {
     required this.channelTitle,
     required this.thumbnailUrl,
     this.publishedAt,
+    this.duration,
+    this.aspectRatio,
   });
+
+  /// 세로 영상 여부. 비율 미조회면 false.
+  bool get isVertical => aspectRatio != null && aspectRatio! < 1.0;
+
+  /// 길이/비율만 채운 복제본을 만든다. (메타 보강용)
+  VideoItem copyWith({Duration? duration, double? aspectRatio}) => VideoItem(
+        videoId: videoId,
+        title: title,
+        channelId: channelId,
+        channelTitle: channelTitle,
+        thumbnailUrl: thumbnailUrl,
+        publishedAt: publishedAt,
+        duration: duration ?? this.duration,
+        aspectRatio: aspectRatio ?? this.aspectRatio,
+      );
+
+  /// ISO 8601 기간(예: `PT1M30S`)을 [Duration] 으로 파싱. 실패 시 null.
+  static Duration? parseIsoDuration(String? iso) {
+    if (iso == null) return null;
+    final m = RegExp(r'^P(?:(\d+)D)?T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$')
+        .firstMatch(iso);
+    if (m == null) return null;
+    int g(int i) => int.tryParse(m.group(i) ?? '') ?? 0;
+    return Duration(days: g(1), hours: g(2), minutes: g(3), seconds: g(4));
+  }
+
+  /// `m:ss` / `h:mm:ss` 형식 라벨. duration 없으면 빈 문자열.
+  String get durationLabel {
+    final d = duration;
+    if (d == null) return '';
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60);
+    final s = d.inSeconds.remainder(60);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return h > 0 ? '$h:${two(m)}:${two(s)}' : '$m:${two(s)}';
+  }
 
   /// `search.list` 응답의 item 1건을 파싱한다.
   /// item.id.videoId 가 없는 경우(채널/재생목록 결과) null 을 반환한다.

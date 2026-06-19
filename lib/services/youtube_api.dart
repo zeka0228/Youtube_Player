@@ -5,6 +5,9 @@ import 'package:http/http.dart' as http;
 import '../config/api_config.dart';
 import '../models/video.dart';
 
+/// 영상 분류용 메타 — 길이 + 종횡비(width/height). 둘 다 null 가능.
+typedef VideoMeta = ({Duration? duration, double? aspectRatio});
+
 /// API 호출 실패를 표현하는 예외.
 class YoutubeApiException implements Exception {
   final String message;
@@ -30,6 +33,7 @@ class YoutubeApi {
   final bool enableCache;
   final Map<String, List<VideoItem>> _searchCache = {};
   final Map<String, VideoDetail?> _detailCache = {};
+  final Map<String, VideoMeta> _metaCache = {};
 
   YoutubeApi({http.Client? client, this.enableCache = true})
       : _client = client ?? http.Client();
@@ -90,10 +94,67 @@ class YoutubeApi {
     return results;
   }
 
+  /// videoId 목록의 메타(길이 + 종횡비)를 일괄 조회. 비용 1유닛/호출.
+  ///
+  /// 쇼츠/동영상 분류에 쓰인다. 길이는 `contentDetails.duration`,
+  /// 종횡비는 `player.embedHtml`(maxWidth 지정 시 실제 비율로 계산됨)의
+  /// width/height 에서 파싱한다. id→[VideoMeta] 맵 반환.
+  /// 캐시된 id 는 호출에서 제외. [ids] 는 한 번에 최대 50개.
+  Future<Map<String, VideoMeta>> fetchVideoMeta(List<String> ids) async {
+    final result = <String, VideoMeta>{};
+    final missing = <String>[];
+    for (final id in ids) {
+      final cached = _metaCache[id];
+      if (enableCache && cached != null) {
+        result[id] = cached;
+      } else {
+        missing.add(id);
+      }
+    }
+    if (missing.isEmpty) return result;
+
+    final json = await _get('videos', {
+      // videos.list 는 part 수와 무관하게 1유닛 → player 를 묶어도 추가 비용 없음.
+      'part': 'contentDetails,player',
+      'id': missing.take(50).join(','),
+      'maxWidth': '320', // 실제 종횡비로 embed 크기를 계산하게 하는 트리거.
+      'maxResults': '50',
+    });
+
+    final items = json['items'];
+    if (items is List) {
+      for (final it in items.whereType<Map<String, dynamic>>()) {
+        final id = it['id'] as String?;
+        if (id == null) continue;
+        final iso = (it['contentDetails'] as Map?)?['duration'] as String?;
+        final embed = (it['player'] as Map?)?['embedHtml'] as String?;
+        final meta = (
+          duration: VideoItem.parseIsoDuration(iso),
+          aspectRatio: _aspectRatioFromEmbed(embed),
+        );
+        result[id] = meta;
+        if (enableCache) _metaCache[id] = meta;
+      }
+    }
+    return result;
+  }
+
+  /// embedHtml 의 `width="W" height="H"` 를 파싱해 W/H 비율을 구한다.
+  static double? _aspectRatioFromEmbed(String? embedHtml) {
+    if (embedHtml == null) return null;
+    final w = RegExp(r'width="(\d+)"').firstMatch(embedHtml);
+    final h = RegExp(r'height="(\d+)"').firstMatch(embedHtml);
+    final width = double.tryParse(w?.group(1) ?? '');
+    final height = double.tryParse(h?.group(1) ?? '');
+    if (width == null || height == null || height == 0) return null;
+    return width / height;
+  }
+
   /// 캐시를 비운다. (예: 사용자 수동 새로고침)
   void clearCache() {
     _searchCache.clear();
     _detailCache.clear();
+    _metaCache.clear();
   }
 
   /// 공통 GET. 키 주입, URL 조립, 상태/파싱 에러 처리를 일원화한다.

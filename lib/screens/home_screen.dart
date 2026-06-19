@@ -31,8 +31,12 @@ class _HomeScreenState extends State<HomeScreen> {
   late final YoutubePlayerController _controller;
   final TextEditingController _searchField = TextEditingController();
 
+  /// 쇼츠 판정 상한 길이. 2024년 이후 쇼츠는 최대 3분.
+  static const Duration _shortMaxDuration = Duration(minutes: 3);
+
   VideoItem? _current;
-  List<VideoItem> _searchResults = const [];
+  List<VideoItem> _searchVideos = const [];
+  List<VideoItem> _searchShorts = const [];
   Recommendations _recs = Recommendations.empty;
   _View _view = _View.searchResults;
   bool _busy = false;
@@ -66,7 +70,7 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
-  /// 검색어로 영상 목록을 가져와 결과 화면을 띄운다. (자동재생 X — 변경 C4)
+  /// 검색어로 영상 목록을 가져와 동영상/쇼츠로 나눠 띄운다. (변경 C4, C5)
   Future<void> _runSearch(String query) async {
     final q = query.trim();
     if (q.isEmpty || _busy) return;
@@ -80,9 +84,32 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       final results = await _api.search(q, maxResults: 25);
       if (!mounted) return;
+
+      // 메타(길이+종횡비) 보강 (쇼츠 분류용). 실패해도 검색 결과는 그대로 노출.
+      var meta = const <String, VideoMeta>{};
+      try {
+        meta =
+            await _api.fetchVideoMeta(results.map((v) => v.videoId).toList());
+      } on YoutubeApiException {
+        meta = const {};
+      }
+      if (!mounted) return;
+
+      final videos = <VideoItem>[];
+      final shorts = <VideoItem>[];
+      for (final v in results) {
+        final m = meta[v.videoId];
+        final enriched = v.copyWith(
+          duration: m?.duration,
+          aspectRatio: m?.aspectRatio,
+        );
+        (_isShort(enriched) ? shorts : videos).add(enriched);
+      }
+
       setState(() {
         _busy = false;
-        _searchResults = results;
+        _searchVideos = videos;
+        _searchShorts = shorts;
         _error = results.isEmpty ? '"$q" 검색 결과가 없습니다.' : null;
       });
     } on YoutubeApiException catch (e) {
@@ -92,6 +119,14 @@ class _HomeScreenState extends State<HomeScreen> {
         _error = e.message;
       });
     }
+  }
+
+  /// 쇼츠 판정: 길이 ≤ 3분 **그리고** 세로 영상(aspectRatio < 1). (변경 C6)
+  /// Data API 에 쇼츠 플래그가 없어 길이+종횡비로 근사한다.
+  bool _isShort(VideoItem v) {
+    final d = v.duration;
+    if (d == null || d.inSeconds <= 0) return false;
+    return d <= _shortMaxDuration && v.isVertical;
   }
 
   /// 영상을 끊김 없이 전환하고 추천을 동적 갱신한다. (핵심 차별점)
@@ -164,27 +199,42 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
-    final watching = _view == _View.watching;
-    final list = watching ? _recs.items : _searchResults;
-    final header = watching ? '추천 동영상' : '검색 결과';
+    if (_view == _View.watching) {
+      if (_recs.isEmpty) return _centerMessage();
+      return ListView(
+        padding: const EdgeInsets.only(bottom: 24),
+        children: [
+          const _SectionHeader('추천 동영상'),
+          ..._recs.items.map(_card),
+        ],
+      );
+    }
 
-    if (list.isEmpty) {
-      return Center(
+    // 검색 결과: 동영상 / 쇼츠 분리. (변경 C5)
+    if (_searchVideos.isEmpty && _searchShorts.isEmpty) {
+      return _centerMessage();
+    }
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 24),
+      children: [
+        if (_searchVideos.isNotEmpty) ...[
+          const _SectionHeader('동영상'),
+          ..._searchVideos.map(_card),
+        ],
+        if (_searchShorts.isNotEmpty) ...[
+          const _SectionHeader('쇼츠', icon: Icons.bolt),
+          ..._searchShorts.map(_card),
+        ],
+      ],
+    );
+  }
+
+  Widget _centerMessage() => Center(
         child: Text(
           _busy ? '불러오는 중…' : '검색어를 입력해 보세요.',
           style: Theme.of(context).textTheme.bodyMedium,
         ),
       );
-    }
-
-    return ListView(
-      padding: const EdgeInsets.only(bottom: 24),
-      children: [
-        _SectionHeader(header),
-        ...list.map(_card),
-      ],
-    );
-  }
 
   Widget _card(VideoItem v) => Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -234,11 +284,12 @@ class _SearchBar extends StatelessWidget {
   }
 }
 
-/// 추천 섹션 헤더 — 좌측 컬러 바 + 굵은 텍스트. (§7)
+/// 섹션 헤더 — 좌측 컬러 바 + 굵은 텍스트 (+ 선택 아이콘). (§7)
 class _SectionHeader extends StatelessWidget {
   final String title;
+  final IconData? icon;
 
-  const _SectionHeader(this.title);
+  const _SectionHeader(this.title, {this.icon});
 
   @override
   Widget build(BuildContext context) {
@@ -257,6 +308,10 @@ class _SectionHeader extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           Text(title, style: theme.textTheme.titleMedium),
+          if (icon != null) ...[
+            const SizedBox(width: 6),
+            Icon(icon, size: 18, color: theme.colorScheme.primary),
+          ],
         ],
       ),
     );
